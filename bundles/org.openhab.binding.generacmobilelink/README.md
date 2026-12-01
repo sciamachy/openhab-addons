@@ -24,17 +24,55 @@ The MobileLink account bridge must be added manually. Once added, generator thin
 
 ### MobileLink Account
 
-| Parameter       | Description                                                                        |
-|-----------------|------------------------------------------------------------------------------------|
-| username        | The user name, typically an email address, used to login to the MobileLink service |
-| password        | The password used to login to the MobileLink service                               |
-| refreshInterval | The frequency to poll for generator updates, minimum duration is 30 seconds        |
+| Parameter       | Description                                                                                          |
+|-----------------|------------------------------------------------------------------------------------------------------|
+| username        | The email address used to log in to the MobileLink app                                               |
+| password        | The password used to log in to the MobileLink app                                                    |
+| mfaCode         | One-time code for accounts with multi-factor authentication, see below. Leave empty otherwise.       |
+| refreshInterval | The frequency to poll for generator updates, minimum duration is 30 seconds                          |
 
 **MobileLink accounts must have been migrated to the current Generac/ecobee login.**
 If you have not logged in to the MobileLink app or website recently, do so once before configuring the binding.
-Accounts with multi-factor authentication enabled are not supported.
-If the login asks for a captcha, the bridge goes offline and stops retrying.
-Log in once through the MobileLink app or website, then disable and re-enable the bridge.
+
+The binding logs in the same way as the MobileLink mobile app, and identifies itself as that app: it uses the app's Auth0 client ID, user agents and Auth0 SDK information, since Generac offers no registration for other clients.
+After the first login it keeps a refresh token in openHAB's storage and does not need to log in again, even after a restart, until MobileLink invalidates that token.
+The refresh token and the private key it is bound to are stored unencrypted in `userdata/jsondb`, like other openHAB credentials; protect that directory and its backups accordingly.
+Changing the username discards the stored token; deleting the bridge in the UI deletes it.
+
+If MobileLink refuses the login, for example because of a wrong password or because it asks for a captcha, the bridge goes `OFFLINE (CONFIGURATION_ERROR)` and stops trying, so that repeated attempts cannot get the account locked.
+Correct the configuration and save it to try again; in the UI, saving without changes also retries.
+If MobileLink asks for a captcha, log in once through the MobileLink app or website first.
+With a `.things` file, change a value (for example clear `mfaCode`) or disable and re-enable the bridge, since an unchanged file is not reloaded.
+Communication errors take the bridge offline after three failed polls in a row; it keeps trying, and logins that fail this way are spaced out from five minutes up to one hour (token refreshes from one minute up to one hour), or longer if MobileLink asks for it.
+
+### Multi-Factor Authentication
+
+If your MobileLink account uses multi-factor authentication, the bridge goes `OFFLINE (AUTHORIZATION_PENDING)` after accepting the password and tells you where to find the code:
+
+- **Authenticator app:** enter the current code as `mfaCode` and save.
+  You can also enter the code together with the email address and password when you first create the bridge, if you save within the code's validity period.
+- **SMS or email:** the code is sent once the password has been accepted.
+  Enter it as `mfaCode` and save within ten minutes.
+
+If no code is entered within ten minutes, the bridge stops the login and says so; it does not start a new one (and send a new SMS or email) by itself.
+Save the configuration to start a new login (see above for `.things` files).
+
+A code is only asked for when the binding has to log in again, not on every restart.
+Each code is used only once, so leaving an old code in the configuration is harmless: the bridge asks for a new one when it needs it.
+Push notifications, passkeys and security keys cannot be used; switch the account to one of the factors above to use it with openHAB.
+
+### Upgrading from Earlier Versions
+
+Earlier versions logged in through the MobileLink website and kept its session cookie, logging in again whenever the session expired.
+This version logs in like the mobile app and keeps a refresh token instead, which is what makes multi-factor authentication usable: a code is needed only for a new login, not every time a session expires.
+The configuration parameters are unchanged: the existing `username` and `password` keep working.
+Accounts with multi-factor authentication need one code on the first start, as described above.
+
+### Generator
+
+| Parameter   | Description                                                                  |
+|-------------|------------------------------------------------------------------------------|
+| generatorId | The ID of the generator, as found by discovery (the MobileLink apparatus ID) |
 
 ## Channels
 
@@ -66,7 +104,7 @@ All channels are read-only.
 ### Things
 
 ```java
-Bridge generacmobilelink:account:main "MobileLink Account" [ userName="foo@bar.com", password="secret",refreshInterval=60 ] {
+Bridge generacmobilelink:account:main "MobileLink Account" [ username="foo@bar.com", password="secret", refreshInterval=60 ] {
     Thing generator 123456 "MobileLink Generator" [ generatorId="123456" ]
 }
 ```
