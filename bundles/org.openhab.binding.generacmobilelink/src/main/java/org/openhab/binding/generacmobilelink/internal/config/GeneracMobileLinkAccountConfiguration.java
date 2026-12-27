@@ -26,4 +26,5 @@ public class GeneracMobileLinkAccountConfiguration {
     public String password = "";
     public String mfaCode = "";
     public Integer refreshInterval = 60;
+    public Integer refreshTokenLifetimeDays = 90;
 }

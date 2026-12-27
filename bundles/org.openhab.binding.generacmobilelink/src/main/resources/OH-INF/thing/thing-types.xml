@@ -8,6 +8,12 @@
 		<label>MobileLink Account</label>
 		<description>MobileLink Cloud Account</description>
 		<semantic-equipment-tag>WebService</semantic-equipment-tag>
+		<channels>
+			<channel id="loginExpires" typeId="loginExpires"/>
+		</channels>
+		<properties>
+			<property name="thingTypeVersion">1</property>
+		</properties>
 		<config-description-ref uri="thing-type:generacmobilelink:account"/>
 	</bridge-type>
 
@@ -76,6 +82,15 @@
 		<item-type>String</item-type>
 		<label>Hero Image URL</label>
 		<description>URL to an image of the generator.</description>
+		<state readOnly="true"/>
+	</channel-type>
+	<channel-type id="loginExpires" advanced="true">
+		<item-type>DateTime</item-type>
+		<label>Login Expires (estimated)</label>
+		<description>When the login is expected to expire, after which a new one-time code is needed on accounts with
+			multi-factor authentication. Estimated from the time of the last login and the configured login lifetime; UNDEF
+			until
+			the binding has logged in once.</description>
 		<state readOnly="true"/>
 	</channel-type>
 	<channel-type id="activationDate">

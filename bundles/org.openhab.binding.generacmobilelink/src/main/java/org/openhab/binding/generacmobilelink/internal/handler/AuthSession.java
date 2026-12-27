@@ -19,6 +19,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.HexFormat;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -55,6 +56,11 @@ import org.slf4j.LoggerFactory;
  * a new one-time code on accounts with MFA. They belong to the account they were issued for and are dropped when the
  * configured username changes.
  *
+ * A refresh token only lives for a fixed time from its login (90 days at Generac), however often it is refreshed. To
+ * renew it at a time of the user's choosing, entering a new one-time code while the current login still works starts
+ * a second login next to it, see {@link #renewIfRequested}. The current tokens stay in use until the second login has
+ * succeeded and replace nothing if it fails.
+ *
  * @author Chris Harris - Initial contribution
  */
 @NonNullByDefault
@@ -63,6 +69,10 @@ class AuthSession {
     static final String KEY_REFRESH_TOKEN = "refreshToken";
     static final String KEY_DPOP_KEY = "dpopKey";
     static final String KEY_USED_MFA_CODE = "usedMfaCode";
+    /** When the stored refresh token was issued by a login (not a refresh), as an ISO-8601 instant. */
+    static final String KEY_LOGIN_ISSUED_AT = "loginIssuedAt";
+    /** The type of second factor whose codes the user can have before Auth0 asks for one. */
+    static final String MFA_TYPE_OTP = "otp";
     /** How long a login waiting for a one-time code is kept. Auth0's login transaction does not live much longer. */
     static final Duration PENDING_LOGIN_LIFETIME = Duration.ofMinutes(10);
     static final Duration MIN_LOGIN_BACKOFF = Duration.ofMinutes(5);
@@ -94,6 +104,8 @@ class AuthSession {
     private volatile boolean configurationApplied = true;
     /** Set when the bridge is removed, so that a login still in progress does not persist tokens again. */
     private volatile boolean closed;
+    /** Why the last renewal of a working login did not (yet) succeed, see {@link #getRenewalProblem()}. */
+    private volatile @Nullable Exception renewalProblem;
 
     AuthSession(Storage<String> storage) {
         this(storage, Clock.systemUTC());
@@ -112,6 +124,11 @@ class AuthSession {
      * @throws IOException on communication errors
      */
     synchronized String getAccessToken(Auth0Client client, GeneracMobileLinkAccountConfiguration config)
+            throws IOException, AuthException, MfaCodeNeededException {
+        return renewIfRequested(client, config, validAccessToken(client, config));
+    }
+
+    private String validAccessToken(Auth0Client client, GeneracMobileLinkAccountConfiguration config)
             throws IOException, AuthException, MfaCodeNeededException {
         TokenSet current = tokens;
         if (refreshWaitCleared || !tokensUsername.equals(config.username)) {
@@ -146,6 +163,14 @@ class AuthSession {
                 if (e.getReason() != Reason.INVALID_GRANT) {
                     throw e;
                 }
+                Instant issuedAt = getLoginIssuedAt();
+                if (issuedAt != null) {
+                    // Shows whether the configured login lifetime matches what MobileLink does
+                    logger.info(
+                            "The refresh token stopped working {} after its login on {} (configured lifetime: {}"
+                                    + " days)",
+                            Duration.between(issuedAt, clock.instant()), issuedAt, config.refreshTokenLifetimeDays);
+                }
                 logger.debug("Refresh token no longer valid, logging in again: {}", e.getMessage());
                 clearRefreshWait();
                 clearTokens();
@@ -156,8 +181,128 @@ class AuthSession {
             }
         }
         TokenSet loggedIn = login(client, config);
-        saveTokens(config.username, loggedIn);
+        saveLogin(config.username, loggedIn);
         return loggedIn.accessToken();
+    }
+
+    /**
+     * Logs in again while the current login still works, if the user entered a one-time code that was not used yet.
+     * The new tokens replace the current ones only once that login succeeded. Each code starts one attempt at most:
+     * a code that failed is not tried again, and nothing is retried by itself, so that a renewal never sends SMS or
+     * email messages the user did not ask for.
+     *
+     * With an authenticator app the entered code completes the login at once. With SMS or email the entered code
+     * only asks for the renewal, since the code that counts is only sent once the login has started; the login then
+     * waits for it, up to {@link #PENDING_LOGIN_LIFETIME}, while the current tokens keep being used.
+     *
+     * @return the access token to use: the new one after a successful renewal, else the current one
+     */
+    private String renewIfRequested(Auth0Client client, GeneracMobileLinkAccountConfiguration config,
+            String accessToken) {
+        TokenSet current = tokens;
+        if (current == null || closed) {
+            return accessToken;
+        }
+        String credentials = config.username + "\n" + config.password;
+        PendingLogin pending = pendingLogin;
+        if (pending != null && !pendingCredentials.equals(credentials)) {
+            logger.debug("Credentials changed, discarding the renewal that waited for a one-time code");
+            pending = null;
+            pendingLogin = null;
+            renewalProblem = null;
+        } else if (pending != null && clock.instant().isAfter(pending.getCreatedAt().plus(PENDING_LOGIN_LIFETIME))) {
+            logger.debug("The renewal that waited for a one-time code has expired");
+            renewalProblem = new MfaCodeNeededException(pending.getMfaType(), MfaCodeNeededException.State.EXPIRED);
+            pending = null;
+            pendingLogin = null;
+        }
+        String code = unusedMfaCode(config.mfaCode);
+        if (code == null) {
+            return accessToken;
+        }
+        try {
+            TokenSet renewed;
+            if (pending == null) {
+                logger.info("A new MFA Code was entered, logging in to MobileLink again to renew the login");
+                // This code starts one attempt only, whatever becomes of it
+                markMfaCodeUsed(code);
+                try {
+                    renewed = client.login(config.username, config.password);
+                } catch (MfaRequiredException e) {
+                    pending = e.getPendingLogin();
+                    pendingLogin = pending;
+                    pendingCredentials = credentials;
+                    pendingCodeRejected = false;
+                    if (!MFA_TYPE_OTP.equals(pending.getMfaType())) {
+                        // Entered before Auth0 sent the code that counts
+                        throw new MfaCodeNeededException(pending.getMfaType(), MfaCodeNeededException.State.WAITING);
+                    }
+                    renewed = submitMfaCode(client, pending, code);
+                }
+            } else {
+                renewed = submitMfaCode(client, pending, code);
+            }
+            if (closed) {
+                return accessToken;
+            }
+            saveLogin(config.username, renewed);
+            logger.info("Renewed the MobileLink login; {}", checkPreviousLogin(client, current));
+            return renewed.accessToken();
+        } catch (MfaCodeNeededException e) {
+            logger.debug("Renewing the login: {}", e.getMessage());
+            renewalProblem = e;
+        } catch (AuthException | IOException e) {
+            if (Thread.currentThread().isInterrupted()) {
+                // dispose() cancelled the poll; that says nothing about MobileLink
+                return accessToken;
+            }
+            logger.info("Could not renew the MobileLink login, the current one stays in use: {}", e.getMessage());
+            renewalProblem = e;
+        }
+        return accessToken;
+    }
+
+    /**
+     * Whether Auth0 still takes the refresh token of the replaced login, which tells whether a login revokes the
+     * earlier ones. Its answer is discarded either way.
+     */
+    private String checkPreviousLogin(Auth0Client client, TokenSet previous) {
+        try {
+            client.refresh(previous.refreshToken(), previous.key());
+            return "the previous refresh token was still accepted after the new login";
+        } catch (AuthException e) {
+            return e.getReason() == Reason.INVALID_GRANT ? "the new login revoked the previous refresh token"
+                    : "could not check the previous refresh token: " + e.getMessage();
+        } catch (IOException e) {
+            return "could not check the previous refresh token: " + e.getMessage();
+        }
+    }
+
+    /**
+     * @return why the last renewal of a working login, see {@link #renewIfRequested}, did not succeed or is still
+     *         waiting: a {@link MfaCodeNeededException}, an {@link AuthException} or an {@link IOException}; or
+     *         {@code null} if there is nothing to report
+     */
+    @Nullable
+    Exception getRenewalProblem() {
+        return renewalProblem;
+    }
+
+    /**
+     * @return when the stored refresh token was issued by a login, or {@code null} if it is not known, for example
+     *         because the login was made by a version of the binding that did not record it
+     */
+    @Nullable
+    Instant getLoginIssuedAt() {
+        String issuedAt = storage.get(KEY_LOGIN_ISSUED_AT);
+        if (issuedAt == null || storage.get(KEY_REFRESH_TOKEN) == null) {
+            return null;
+        }
+        try {
+            return Instant.parse(issuedAt);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     /**
@@ -221,6 +366,7 @@ class AuthSession {
         closed = true;
         clearTokens();
         pendingLogin = null;
+        renewalProblem = null;
         storage.remove(KEY_USED_MFA_CODE);
     }
 
@@ -254,6 +400,10 @@ class AuthSession {
             try {
                 logger.debug("Logging in to MobileLink");
                 TokenSet result = client.login(config.username, config.password);
+                if (code != null) {
+                    // The account asks for no code; a code left in the configuration must not start a renewal
+                    markMfaCodeUsed(code);
+                }
                 loginSucceeded();
                 return result;
             } catch (MfaRequiredException e) {
@@ -300,9 +450,7 @@ class AuthSession {
 
     private TokenSet submitMfaCode(Auth0Client client, PendingLogin pending, String code)
             throws IOException, AuthException, MfaCodeNeededException {
-        if (!closed) {
-            storage.put(KEY_USED_MFA_CODE, fingerprint(code));
-        }
+        markMfaCodeUsed(code);
         try {
             TokenSet result = client.submitMfaCode(pending, code);
             pendingLogin = null;
@@ -327,6 +475,12 @@ class AuthSession {
             pendingLogin = null;
             loginFailed(e);
             throw e;
+        }
+    }
+
+    private void markMfaCodeUsed(String code) {
+        if (!closed) {
+            storage.put(KEY_USED_MFA_CODE, fingerprint(code));
         }
     }
 
@@ -359,6 +513,17 @@ class AuthSession {
         }
     }
 
+    /**
+     * Saves the tokens of a new login, and when it was, since the refresh token expires a fixed time after that.
+     */
+    private void saveLogin(String username, TokenSet newTokens) {
+        saveTokens(username, newTokens);
+        if (!closed) {
+            storage.put(KEY_LOGIN_ISSUED_AT, clock.instant().toString());
+            renewalProblem = null;
+        }
+    }
+
     private void saveTokens(String username, TokenSet newTokens) {
         if (closed) {
             return;
@@ -375,6 +540,7 @@ class AuthSession {
         storage.remove(KEY_USERNAME);
         storage.remove(KEY_REFRESH_TOKEN);
         storage.remove(KEY_DPOP_KEY);
+        storage.remove(KEY_LOGIN_ISSUED_AT);
     }
 
     static String fingerprint(String value) {

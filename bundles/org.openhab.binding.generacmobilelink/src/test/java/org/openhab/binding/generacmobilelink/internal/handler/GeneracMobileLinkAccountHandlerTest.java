@@ -39,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.openhab.binding.generacmobilelink.internal.GeneracMobileLinkBindingConstants;
 import org.openhab.binding.generacmobilelink.internal.api.Auth0Client;
 import org.openhab.binding.generacmobilelink.internal.api.AuthException;
 import org.openhab.binding.generacmobilelink.internal.api.AuthException.Reason;
@@ -50,14 +51,18 @@ import org.openhab.binding.generacmobilelink.internal.api.TokenSet;
 import org.openhab.binding.generacmobilelink.internal.discovery.GeneracMobileLinkDiscoveryService;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.io.net.http.HttpClientFactory;
+import org.openhab.core.library.types.DateTimeType;
 import org.openhab.core.test.storage.VolatileStorage;
 import org.openhab.core.thing.Bridge;
+import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.ThingStatusInfo;
+import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.ThingHandlerCallback;
 import org.openhab.core.thing.binding.builder.BridgeBuilder;
+import org.openhab.core.types.UnDefType;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -85,11 +90,14 @@ public class GeneracMobileLinkAccountHandlerTest {
     private @Nullable HttpServer api;
     private @Nullable GeneracMobileLinkAccountHandler handler;
     private ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+    private ThingHandlerCallback callback = mock(ThingHandlerCallback.class);
+    private VolatileStorage<String> storage = new VolatileStorage<>();
 
     @BeforeEach
     public void setUp() throws Exception {
         auth0 = mock(Auth0Client.class);
-        session = new AuthSession(new VolatileStorage<>(), clock);
+        storage = new VolatileStorage<>();
+        session = new AuthSession(storage, clock);
         HttpServer api = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         api.createContext("/api/v5/Apparatus/list", exchange -> {
             apiAuthorizations.add(String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
@@ -145,6 +153,7 @@ public class GeneracMobileLinkAccountHandlerTest {
             return future;
         });
         ThingHandlerCallback callback = mock(ThingHandlerCallback.class);
+        this.callback = callback;
         doAnswer(invocation -> {
             ThingStatusInfo info = invocation.getArgument(1);
             ((Thing) invocation.getArgument(0)).setStatusInfo(info);
@@ -585,5 +594,129 @@ public class GeneracMobileLinkAccountHandlerTest {
     public void defaultIntervalIsOneMinute() {
         start(bridge(""));
         verify(executor).scheduleWithFixedDelay(any(), eq(1L), eq(60L), eq(TimeUnit.SECONDS));
+    }
+
+    // ---- renewing the login and its expiry -----------------------------------------------------------------------
+
+    private static final String RENEWAL = "@text/thing.generacmobilelink.account.online.renewal-";
+    private static final ChannelUID LOGIN_EXPIRES = new ChannelUID(new ThingUID(THING_TYPE_ACCOUNT, "test"),
+            GeneracMobileLinkBindingConstants.CHANNEL_LOGIN_EXPIRES);
+
+    private GeneracMobileLinkAccountHandler onlineWithMfa() throws Exception {
+        PendingLogin first = pending("otp");
+        doThrow(new MfaRequiredException(first)).when(auth0).login(any(), any());
+        when(auth0.submitMfaCode(first, "111111")).thenReturn(tokens());
+        GeneracMobileLinkAccountHandler handler = start(bridge("111111"));
+        poll();
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
+        clearInvocations(auth0);
+        return handler;
+    }
+
+    @Test
+    public void failedRenewalKeepsTheBridgeOnlineAndSaysWhy() throws Exception {
+        GeneracMobileLinkAccountHandler handler = onlineWithMfa();
+        PendingLogin renewal = pending("otp");
+        doThrow(new MfaRequiredException(renewal)).when(auth0).login(any(), any());
+        when(auth0.submitMfaCode(renewal, "222222"))
+                .thenThrow(new AuthException(Reason.INVALID_MFA_CODE, "invalid-code"));
+
+        handler.handleConfigurationUpdate(Map.of("mfaCode", "222222"));
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, RENEWAL + "mfa-code-rejected");
+        assertEquals(0, offlineCount());
+        assertEquals("Bearer access-1", apiAuthorizations.get(apiAuthorizations.size() - 1));
+
+        // A further poll keeps the description without updating the status again
+        int updates = statuses.size();
+        poll();
+        assertEquals(updates, statuses.size());
+
+        when(auth0.submitMfaCode(renewal, "333333"))
+                .thenReturn(new TokenSet("access-2", clock.instant().plus(Duration.ofHours(2)), "refresh-2", KEY));
+        handler.handleConfigurationUpdate(Map.of("mfaCode", "333333"));
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
+        assertEquals("Bearer access-2", apiAuthorizations.get(apiAuthorizations.size() - 1));
+        assertEquals(0, offlineCount());
+    }
+
+    @Test
+    public void renewalWaitingForAnSmsCodeKeepsTheBridgeOnline() throws Exception {
+        GeneracMobileLinkAccountHandler handler = onlineWithMfa();
+        doThrow(new MfaRequiredException(pending("sms"))).when(auth0).login(any(), any());
+
+        handler.handleConfigurationUpdate(Map.of("mfaCode", "renew"));
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, RENEWAL + "mfa-sms");
+
+        // Nobody enters the code: the bridge stays online and says so, without starting another login
+        clock.advance(AuthSession.PENDING_LOGIN_LIFETIME.plusSeconds(1));
+        poll();
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, RENEWAL + "mfa-expired");
+        verify(auth0, times(1)).login(any(), any());
+        assertEquals(0, offlineCount());
+    }
+
+    @Test
+    public void renewalWithARejectedPasswordKeepsTheBridgeOnline() throws Exception {
+        GeneracMobileLinkAccountHandler handler = onlineWithMfa();
+        doThrow(new AuthException(Reason.INVALID_CREDENTIALS, "wrong")).when(auth0).login(any(), any());
+
+        handler.handleConfigurationUpdate(Map.of("mfaCode", "222222"));
+        poll();
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, RENEWAL + "invalid-credentials");
+        verify(auth0, times(1)).login(any(), any());
+    }
+
+    @Test
+    public void renewalBlockedByTheServiceKeepsTheBridgeOnline() throws Exception {
+        GeneracMobileLinkAccountHandler handler = onlineWithMfa();
+        doThrow(new IOException("HTTP 403 \"blocked\"")).when(auth0).login(any(), any());
+
+        handler.handleConfigurationUpdate(Map.of("mfaCode", "222222"));
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, RENEWAL + "failed [\"HTTP 403 'blocked'\"]");
+    }
+
+    @Test
+    public void loginExpiresIsTheLoginTimePlusTheLifetime() throws Exception {
+        when(auth0.login(any(), any())).thenReturn(tokens());
+        start(bridge(""));
+        poll();
+
+        verify(callback).stateUpdated(LOGIN_EXPIRES, new DateTimeType(clock.instant().plus(Duration.ofDays(90))));
+    }
+
+    @Test
+    public void loginExpiresUsesTheConfiguredLifetime() throws Exception {
+        when(auth0.login(any(), any())).thenReturn(tokens());
+        Bridge bridge = bridge("");
+        bridge.getConfiguration().put("refreshTokenLifetimeDays", 30);
+        start(bridge);
+        poll();
+
+        verify(callback).stateUpdated(LOGIN_EXPIRES, new DateTimeType(clock.instant().plus(Duration.ofDays(30))));
+    }
+
+    @Test
+    public void loginExpiresIsUndefinedForALoginOfUnknownAge() throws Exception {
+        // Tokens stored by a version that did not record when it logged in
+        storage.put(AuthSession.KEY_USERNAME, "user@example.com");
+        storage.put(AuthSession.KEY_REFRESH_TOKEN, "refresh-1");
+        storage.put(AuthSession.KEY_DPOP_KEY, KEY.encode());
+        when(auth0.refresh(any(), any())).thenReturn(tokens());
+        start(bridge(""));
+        poll();
+
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
+        verify(callback).stateUpdated(LOGIN_EXPIRES, UnDefType.UNDEF);
+        verify(auth0, never()).login(any(), any());
     }
 }
