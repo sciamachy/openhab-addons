@@ -29,6 +29,8 @@ public class GeneracMobileLinkBindingConstants {
 
     public static final String PROPERTY_GENERATOR_ID = "generatorId";
 
+    public static final String CHANNEL_LOGIN_EXPIRES = "loginExpires";
+
     public static final String CHANNEL_HERO_IMAGE_URL = "heroImageUrl";
     public static final String CHANNEL_STATUS_LABEL = "statusLabel";
     public static final String CHANNEL_STATUS_TEXT = "statusText";

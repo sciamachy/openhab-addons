@@ -24,12 +24,13 @@ The MobileLink account bridge must be added manually. Once added, generator thin
 
 ### MobileLink Account
 
-| Parameter       | Description                                                                                          |
-|-----------------|------------------------------------------------------------------------------------------------------|
-| username        | The email address used to log in to the MobileLink app                                               |
-| password        | The password used to log in to the MobileLink app                                                    |
-| mfaCode         | One-time code for accounts with multi-factor authentication, see below. Leave empty otherwise.       |
-| refreshInterval | The frequency to poll for generator updates, minimum duration is 30 seconds                          |
+| Parameter                | Description                                                                                                     |
+|--------------------------|-----------------------------------------------------------------------------------------------------------------|
+| username                 | The email address used to log in to the MobileLink app                                                          |
+| password                 | The password used to log in to the MobileLink app                                                               |
+| mfaCode                  | One-time code for accounts with multi-factor authentication, see below. Leave empty otherwise.                  |
+| refreshInterval          | The frequency to poll for generator updates, minimum duration is 30 seconds                                     |
+| refreshTokenLifetimeDays | How long a login lasts at MobileLink, in days (advanced, default 90). Only used for the `loginExpires` channel. |
 
 **MobileLink accounts must have been migrated to the current Generac/ecobee login.**
 If you have not logged in to the MobileLink app or website recently, do so once before configuring the binding.
@@ -61,6 +62,18 @@ A code is only asked for when the binding has to log in again, not on every rest
 Each code is used only once, so leaving an old code in the configuration is harmless: the bridge asks for a new one when it needs it.
 Push notifications, passkeys and security keys cannot be used; switch the account to one of the factors above to use it with openHAB.
 
+#### Renewing the Login
+
+A login lasts 90 days at MobileLink, however often the binding refreshes its tokens; after that the bridge goes `OFFLINE (AUTHORIZATION_PENDING)` and asks for a code.
+To renew the login at a time of your choosing instead, enter a new code as `mfaCode` and save while the bridge is online.
+The bridge logs in again next to the current login and switches to the new one once it has succeeded; until then, and if the new login fails, it stays online with the current one, and the status description says what happened.
+
+- **Authenticator app:** enter the current code and save.
+- **SMS or email:** enter any new value (for example `renew`) and save; this starts the login and MobileLink sends a code.
+  Enter that code as `mfaCode` and save within ten minutes.
+
+Each entered code starts one attempt at most; to try again, enter a new one.
+
 ### Upgrading from Earlier Versions
 
 Earlier versions logged in through the MobileLink website and kept its session cookie, logging in again whenever the session expired.
@@ -75,6 +88,14 @@ Accounts with multi-factor authentication need one code on the first start, as d
 | generatorId | The ID of the generator, as found by discovery (the MobileLink apparatus ID) |
 
 ## Channels
+
+### Account Channels
+
+| Channel ID   | Item Type | Description                                                                                                                                                |
+|--------------|-----------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| loginExpires | DateTime  | When the login is expected to expire (advanced): the time of the last login plus `refreshTokenLifetimeDays`. `UNDEF` until the binding has logged in once. |
+
+Renew the login before this time to avoid an interruption, see [Renewing the Login](#renewing-the-login).
 
 ### Generator Channels
 

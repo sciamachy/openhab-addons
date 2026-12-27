@@ -16,14 +16,23 @@
 		</parameter>
 		<parameter name="mfaCode" type="text">
 			<label>MFA Code</label>
-			<description>One-time code for accounts with multi-factor authentication. Only needed when the bridge status asks
-				for
-				it: enter the current code from the authenticator app, or the code sent by SMS or email, and save.</description>
+			<description>One-time code for accounts with multi-factor authentication. Needed when the bridge status asks for
+				it:
+				enter the current code from the authenticator app, or the code sent by SMS or email, and save. Entering a
+				new code
+				while the bridge is online renews the login, which otherwise expires 90 days after it was made.</description>
 		</parameter>
 		<parameter name="refreshInterval" type="integer" min="30" required="true" unit="s">
 			<label>Refresh Interval</label>
 			<description>Specifies the refresh interval in seconds</description>
 			<default>60</default>
+		</parameter>
+		<parameter name="refreshTokenLifetimeDays" type="integer" min="1" unit="d">
+			<label>Login Lifetime</label>
+			<description>How long a login lasts at MobileLink, in days, however often its tokens are refreshed. Only used to
+				estimate when the login expires.</description>
+			<default>90</default>
+			<advanced>true</advanced>
 		</parameter>
 	</config-description>
 

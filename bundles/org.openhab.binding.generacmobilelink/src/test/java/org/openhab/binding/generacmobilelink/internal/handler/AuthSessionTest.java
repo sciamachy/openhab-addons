@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.time.Instant;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openhab.binding.generacmobilelink.internal.api.Auth0Client;
@@ -490,5 +491,289 @@ public class AuthSessionTest {
         assertEquals("access-1", session.getCachedAccessToken());
         clock.advance(Duration.ofHours(2));
         assertNull(session.getCachedAccessToken());
+    }
+
+    // ---- renewing a working login --------------------------------------------------------------------------------
+
+    private static final DPoPKey NEW_KEY = DPoPKey.generate();
+
+    private TokenSet newTokens() {
+        return new TokenSet("access-2", clock.instant().plus(Duration.ofHours(2)), "refresh-2", NEW_KEY);
+    }
+
+    /** Logs in with an authenticator app code, as on the first start of an account with MFA. */
+    private void loggedInWithMfa() throws Exception {
+        PendingLogin first = pending("otp");
+        doThrow(new MfaRequiredException(first)).when(client).login(any(), any());
+        when(client.submitMfaCode(first, "111111")).thenReturn(tokens("access-1"));
+        config.mfaCode = "111111";
+        assertEquals("access-1", session.getAccessToken(client, config));
+        clearInvocations(client);
+    }
+
+    private PendingLogin renewalAsks(String mfaType) throws Exception {
+        PendingLogin renewal = pending(mfaType);
+        doThrow(new MfaRequiredException(renewal)).when(client).login(any(), any());
+        return renewal;
+    }
+
+    private void assertCurrentLoginKept() {
+        assertEquals("refresh-1", storage.get(KEY_REFRESH_TOKEN));
+        String storedKey = storage.get(KEY_DPOP_KEY);
+        assertNotNull(storedKey);
+        assertEquals(KEY.thumbprint(), DPoPKey.decode(storedKey).thumbprint());
+    }
+
+    private MfaCodeNeededException.@Nullable State renewalState() {
+        return session.getRenewalProblem() instanceof MfaCodeNeededException e ? e.getState() : null;
+    }
+
+    @Test
+    public void loginRecordsWhenItWasIssuedButRefreshesDoNot() throws Exception {
+        when(client.login(any(), any())).thenReturn(tokens("access-1"));
+        assertNull(session.getLoginIssuedAt());
+        session.getAccessToken(client, config);
+        assertEquals(START, session.getLoginIssuedAt());
+        assertEquals(START.toString(), storage.get(KEY_LOGIN_ISSUED_AT));
+
+        clock.advance(Duration.ofHours(2));
+        when(client.refresh(any(), any())).thenReturn(tokens("access-2"));
+        assertEquals("access-2", session.getAccessToken(client, config));
+        assertEquals(START, session.getLoginIssuedAt());
+
+        session.reset();
+        assertNull(storage.get(KEY_LOGIN_ISSUED_AT));
+    }
+
+    @Test
+    public void tokensStoredWithoutAnIssueTimeHaveNone() throws Exception {
+        storage.put(KEY_USERNAME, "user@example.com");
+        storage.put(KEY_REFRESH_TOKEN, "refresh-1");
+        storage.put(KEY_DPOP_KEY, KEY.encode());
+        when(client.refresh(any(), any())).thenReturn(tokens("access-1"));
+
+        assertEquals("access-1", session.getAccessToken(client, config));
+        assertNull(session.getLoginIssuedAt());
+
+        storage.put(KEY_LOGIN_ISSUED_AT, "not a time");
+        assertNull(session.getLoginIssuedAt());
+    }
+
+    @Test
+    public void codeOfTheFirstLoginDoesNotStartARenewal() throws Exception {
+        loggedInWithMfa();
+        assertEquals("access-1", session.getAccessToken(client, config));
+        verify(client, never()).login(any(), any());
+        assertNull(session.getRenewalProblem());
+    }
+
+    @Test
+    public void codeLeftInTheConfigurationOfAnAccountWithoutMfaDoesNotStartARenewal() throws Exception {
+        config.mfaCode = "123456";
+        when(client.login(any(), any())).thenReturn(tokens("access-1"));
+        session.getAccessToken(client, config);
+        session.getAccessToken(client, config);
+        verify(client, times(1)).login(any(), any());
+    }
+
+    @Test
+    public void newAuthenticatorCodeRenewsAWorkingLogin() throws Exception {
+        loggedInWithMfa();
+        clock.advance(Duration.ofMinutes(30));
+        PendingLogin renewal = renewalAsks("otp");
+        when(client.submitMfaCode(renewal, "222222")).thenReturn(newTokens());
+        config.mfaCode = "222222";
+
+        assertEquals("access-2", session.getAccessToken(client, config));
+
+        assertEquals("refresh-2", storage.get(KEY_REFRESH_TOKEN));
+        String storedKey = storage.get(KEY_DPOP_KEY);
+        assertNotNull(storedKey);
+        assertEquals(NEW_KEY.thumbprint(), DPoPKey.decode(storedKey).thumbprint());
+        assertEquals(START.plus(Duration.ofMinutes(30)), session.getLoginIssuedAt());
+        assertNull(session.getRenewalProblem());
+        // The previous refresh token is tried once, to tell whether the new login revoked it
+        verify(client, times(1)).refresh("refresh-1", KEY);
+
+        // Done: later polls use the new tokens and do not log in again
+        assertEquals("access-2", session.getAccessToken(client, config));
+        verify(client, times(1)).login(any(), any());
+        verify(client, times(1)).submitMfaCode(any(), any());
+    }
+
+    @Test
+    public void renewalSucceedsWhateverTheCheckOfThePreviousLoginSays() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("otp");
+        when(client.submitMfaCode(renewal, "222222")).thenReturn(newTokens());
+        when(client.refresh("refresh-1", KEY)).thenThrow(new AuthException(Reason.INVALID_GRANT, "revoked"));
+        config.mfaCode = "222222";
+
+        assertEquals("access-2", session.getAccessToken(client, config));
+        assertEquals("refresh-2", storage.get(KEY_REFRESH_TOKEN));
+    }
+
+    @Test
+    public void rejectedRenewalCodeKeepsTheCurrentLogin() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("otp");
+        when(client.submitMfaCode(renewal, "222222"))
+                .thenThrow(new AuthException(Reason.INVALID_MFA_CODE, "invalid-code"));
+        config.mfaCode = "222222";
+
+        assertEquals("access-1", session.getAccessToken(client, config));
+        assertCurrentLoginKept();
+        assertEquals(MfaCodeNeededException.State.REJECTED, renewalState());
+        assertEquals(START, session.getLoginIssuedAt());
+
+        // Not submitted again, and no new login
+        assertEquals("access-1", session.getAccessToken(client, config));
+        verify(client, times(1)).submitMfaCode(any(), any());
+        verify(client, times(1)).login(any(), any());
+
+        // A new code goes to the same login
+        config.mfaCode = "333333";
+        when(client.submitMfaCode(renewal, "333333")).thenReturn(newTokens());
+        assertEquals("access-2", session.getAccessToken(client, config));
+        verify(client, times(1)).login(any(), any());
+        assertNull(session.getRenewalProblem());
+    }
+
+    @Test
+    public void smsRenewalWaitsForTheCodeSentAfterTheRequest() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("sms");
+        config.mfaCode = "renew";
+
+        assertEquals("access-1", session.getAccessToken(client, config));
+        assertEquals(MfaCodeNeededException.State.WAITING, renewalState());
+        // The value that asked for the renewal is not a code
+        verify(client, never()).submitMfaCode(any(), any());
+
+        // Polls while waiting keep using the current login and send no further SMS
+        clock.advance(Duration.ofMinutes(5));
+        assertEquals("access-1", session.getAccessToken(client, config));
+        verify(client, times(1)).login(any(), any());
+
+        config.mfaCode = "123456";
+        when(client.submitMfaCode(renewal, "123456")).thenReturn(newTokens());
+        assertEquals("access-2", session.getAccessToken(client, config));
+        assertEquals("refresh-2", storage.get(KEY_REFRESH_TOKEN));
+    }
+
+    @Test
+    public void renewalWaitingInVainExpiresWithoutANewLogin() throws Exception {
+        loggedInWithMfa();
+        renewalAsks("email");
+        config.mfaCode = "renew";
+        session.getAccessToken(client, config);
+
+        for (int i = 0; i < 3; i++) {
+            clock.advance(PENDING_LOGIN_LIFETIME.plusSeconds(1));
+            session.configurationApplied();
+            assertEquals("access-1", session.getAccessToken(client, config));
+            assertEquals(MfaCodeNeededException.State.EXPIRED, renewalState());
+        }
+        verify(client, times(1)).login(any(), any());
+        verify(client, never()).submitMfaCode(any(), any());
+        assertCurrentLoginKept();
+
+        // A code entered too late starts a new attempt rather than going to the expired login
+        PendingLogin second = renewalAsks("email");
+        config.mfaCode = "123456";
+        assertEquals("access-1", session.getAccessToken(client, config));
+        verify(client, times(2)).login(any(), any());
+        verify(client, never()).submitMfaCode(any(), any());
+        assertEquals(MfaCodeNeededException.State.WAITING, renewalState());
+        when(client.submitMfaCode(second, "654321")).thenReturn(newTokens());
+        config.mfaCode = "654321";
+        assertEquals("access-2", session.getAccessToken(client, config));
+    }
+
+    @Test
+    public void rejectedPasswordDuringRenewalKeepsTheCurrentLoginAndIsNotRetried() throws Exception {
+        loggedInWithMfa();
+        doThrow(new AuthException(Reason.INVALID_CREDENTIALS, "wrong password")).when(client).login(any(), any());
+        config.mfaCode = "222222";
+
+        assertEquals("access-1", session.getAccessToken(client, config));
+        session.configurationApplied();
+        assertEquals("access-1", session.getAccessToken(client, config));
+
+        verify(client, times(1)).login(any(), any());
+        assertCurrentLoginKept();
+        assertTrue(session.getRenewalProblem() instanceof AuthException);
+    }
+
+    @Test
+    public void communicationErrorDuringRenewalKeepsTheCurrentLoginAndIsNotRetried() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("otp");
+        when(client.submitMfaCode(renewal, "222222")).thenThrow(new IOException("blocked by the WAF"));
+        config.mfaCode = "222222";
+
+        assertEquals("access-1", session.getAccessToken(client, config));
+        clock.advance(MAX_LOGIN_BACKOFF);
+        assertEquals("access-1", session.getAccessToken(client, config));
+
+        verify(client, times(1)).login(any(), any());
+        verify(client, times(1)).submitMfaCode(any(), any());
+        assertCurrentLoginKept();
+        assertTrue(session.getRenewalProblem() instanceof IOException);
+    }
+
+    @Test
+    public void expiringCurrentLoginTakesOverTheWaitingRenewal() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("sms");
+        config.mfaCode = "renew";
+        session.getAccessToken(client, config);
+
+        // The current refresh token reaches its end while the renewal waits for the SMS code
+        session.invalidateAccessToken();
+        when(client.refresh(any(), any())).thenThrow(new AuthException(Reason.INVALID_GRANT, "expired"));
+        assertEquals(MfaCodeNeededException.State.WAITING,
+                assertThrows(MfaCodeNeededException.class, () -> session.getAccessToken(client, config)).getState());
+        verify(client, times(1)).login(any(), any());
+
+        config.mfaCode = "123456";
+        when(client.submitMfaCode(renewal, "123456")).thenReturn(newTokens());
+        assertEquals("access-2", session.getAccessToken(client, config));
+        verify(client, times(1)).login(any(), any());
+    }
+
+    @Test
+    public void changedCredentialsDropTheWaitingRenewal() throws Exception {
+        loggedInWithMfa();
+        renewalAsks("sms");
+        config.mfaCode = "renew";
+        session.getAccessToken(client, config);
+
+        config.password = "new-secret";
+        config.mfaCode = "123456";
+        PendingLogin second = renewalAsks("sms");
+        assertEquals("access-1", session.getAccessToken(client, config));
+        verify(client).login("user@example.com", "new-secret");
+        verify(client, never()).submitMfaCode(any(), any());
+        assertEquals(MfaCodeNeededException.State.WAITING, renewalState());
+        assertNotNull(second);
+    }
+
+    @Test
+    public void renewalFinishingAfterRemovalPersistsNothing() throws Exception {
+        loggedInWithMfa();
+        PendingLogin renewal = renewalAsks("otp");
+        when(client.submitMfaCode(renewal, "222222")).thenAnswer(invocation -> {
+            session.reset();
+            return newTokens();
+        });
+        config.mfaCode = "222222";
+
+        session.getAccessToken(client, config);
+
+        assertNull(storage.get(KEY_REFRESH_TOKEN));
+        assertNull(storage.get(KEY_LOGIN_ISSUED_AT));
+        // Nor does it check the previous login, which belongs to a bridge that no longer exists
+        verify(client, never()).refresh(any(), any());
     }
 }

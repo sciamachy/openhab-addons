@@ -13,8 +13,11 @@
 package org.openhab.binding.generacmobilelink.internal.handler;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +45,7 @@ import org.openhab.binding.generacmobilelink.internal.discovery.GeneracMobileLin
 import org.openhab.binding.generacmobilelink.internal.dto.Apparatus;
 import org.openhab.binding.generacmobilelink.internal.dto.ApparatusDetail;
 import org.openhab.core.io.net.http.HttpClientFactory;
+import org.openhab.core.library.types.DateTimeType;
 import org.openhab.core.storage.StorageService;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.ChannelUID;
@@ -52,6 +56,7 @@ import org.openhab.core.thing.ThingStatusInfo;
 import org.openhab.core.thing.binding.BaseBridgeHandler;
 import org.openhab.core.thing.binding.ThingHandler;
 import org.openhab.core.types.Command;
+import org.openhab.core.types.UnDefType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -258,6 +263,7 @@ public class GeneracMobileLinkAccountHandler extends BaseBridgeHandler {
                     getConfigAs(GeneracMobileLinkAccountConfiguration.class));
             updateGeneratorThings(client, accessToken, generation);
             authSession.accessTokenAccepted();
+            updateLoginExpires(generation);
             consecutivePollFailures.set(0);
         } catch (MfaCodeNeededException e) {
             logger.debug("{}", e.getMessage());
@@ -292,9 +298,46 @@ public class GeneracMobileLinkAccountHandler extends BaseBridgeHandler {
     }
 
     private void updateOnline(int generation) {
-        if (generation == pollGeneration) {
-            updateStatus(ThingStatus.ONLINE);
+        if (generation != pollGeneration) {
+            return;
         }
+        String description = renewalDescription(authSession.getRenewalProblem());
+        ThingStatusInfo status = getThing().getStatusInfo();
+        if (status.getStatus() != ThingStatus.ONLINE || !Objects.equals(status.getDescription(), description)) {
+            updateStatus(ThingStatus.ONLINE, description);
+        }
+    }
+
+    private void updateLoginExpires(int generation) {
+        if (generation != pollGeneration) {
+            return;
+        }
+        Instant issuedAt = authSession.getLoginIssuedAt();
+        int lifetimeDays = getConfigAs(GeneracMobileLinkAccountConfiguration.class).refreshTokenLifetimeDays;
+        updateState(GeneracMobileLinkBindingConstants.CHANNEL_LOGIN_EXPIRES,
+                issuedAt != null ? new DateTimeType(issuedAt.plus(Duration.ofDays(lifetimeDays))) : UnDefType.UNDEF);
+    }
+
+    /**
+     * The bridge stays online while a renewal of the login waits for a code or after it failed, since the current
+     * login still works; the status description says what happened.
+     */
+    private static @Nullable String renewalDescription(@Nullable Exception problem) {
+        String prefix = "@text/thing.generacmobilelink.account.online.renewal-";
+        if (problem instanceof MfaCodeNeededException e) {
+            return prefix + switch (e.getState()) {
+                case WAITING -> "mfa-" + e.getMfaType();
+                case REJECTED -> "mfa-code-rejected";
+                case EXPIRED -> "mfa-expired";
+            };
+        }
+        if (problem instanceof AuthException e && e.getReason() == AuthException.Reason.INVALID_CREDENTIALS) {
+            return prefix + "invalid-credentials";
+        }
+        if (problem != null) {
+            return prefix + "failed [\"" + String.valueOf(problem.getMessage()).replace('"', '\'') + "\"]";
+        }
+        return null;
     }
 
     /**
@@ -346,9 +389,7 @@ public class GeneracMobileLinkAccountHandler extends BaseBridgeHandler {
             logger.debug("Could not decode apparatuses response");
             return;
         }
-        if (getThing().getStatus() != ThingStatus.ONLINE) {
-            updateOnline(generation);
-        }
+        updateOnline(generation);
         for (Apparatus apparatus : apparatuses) {
             if (apparatus.type != 0) {
                 logger.debug("Unknown apparatus type {} {}", apparatus.type, apparatus.name);
