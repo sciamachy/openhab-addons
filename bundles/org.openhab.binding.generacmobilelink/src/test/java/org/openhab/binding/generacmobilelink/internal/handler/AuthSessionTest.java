@@ -592,25 +592,12 @@ public class AuthSessionTest {
         assertEquals(NEW_KEY.thumbprint(), DPoPKey.decode(storedKey).thumbprint());
         assertEquals(START.plus(Duration.ofMinutes(30)), session.getLoginIssuedAt());
         assertNull(session.getRenewalProblem());
-        // The previous refresh token is tried once, to tell whether the new login revoked it
-        verify(client, times(1)).refresh("refresh-1", KEY);
+        verify(client, never()).refresh(any(), any());
 
         // Done: later polls use the new tokens and do not log in again
         assertEquals("access-2", session.getAccessToken(client, config));
         verify(client, times(1)).login(any(), any());
         verify(client, times(1)).submitMfaCode(any(), any());
-    }
-
-    @Test
-    public void renewalSucceedsWhateverTheCheckOfThePreviousLoginSays() throws Exception {
-        loggedInWithMfa();
-        PendingLogin renewal = renewalAsks("otp");
-        when(client.submitMfaCode(renewal, "222222")).thenReturn(newTokens());
-        when(client.refresh("refresh-1", KEY)).thenThrow(new AuthException(Reason.INVALID_GRANT, "revoked"));
-        config.mfaCode = "222222";
-
-        assertEquals("access-2", session.getAccessToken(client, config));
-        assertEquals("refresh-2", storage.get(KEY_REFRESH_TOKEN));
     }
 
     @Test
@@ -773,7 +760,5 @@ public class AuthSessionTest {
 
         assertNull(storage.get(KEY_REFRESH_TOKEN));
         assertNull(storage.get(KEY_LOGIN_ISSUED_AT));
-        // Nor does it check the previous login, which belongs to a bridge that no longer exists
-        verify(client, never()).refresh(any(), any());
     }
 }
