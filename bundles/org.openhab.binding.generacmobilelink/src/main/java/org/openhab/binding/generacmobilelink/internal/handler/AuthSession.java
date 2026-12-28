@@ -246,7 +246,7 @@ class AuthSession {
                 return accessToken;
             }
             saveLogin(config.username, renewed);
-            logger.info("Renewed the MobileLink login; {}", checkPreviousLogin(client, current));
+            logger.info("Renewed the MobileLink login");
             return renewed.accessToken();
         } catch (MfaCodeNeededException e) {
             logger.debug("Renewing the login: {}", e.getMessage());
@@ -260,22 +260,6 @@ class AuthSession {
             renewalProblem = e;
         }
         return accessToken;
-    }
-
-    /**
-     * Whether Auth0 still takes the refresh token of the replaced login, which tells whether a login revokes the
-     * earlier ones. Its answer is discarded either way.
-     */
-    private String checkPreviousLogin(Auth0Client client, TokenSet previous) {
-        try {
-            client.refresh(previous.refreshToken(), previous.key());
-            return "the previous refresh token was still accepted after the new login";
-        } catch (AuthException e) {
-            return e.getReason() == Reason.INVALID_GRANT ? "the new login revoked the previous refresh token"
-                    : "could not check the previous refresh token: " + e.getMessage();
-        } catch (IOException e) {
-            return "could not check the previous refresh token: " + e.getMessage();
-        }
     }
 
     /**
