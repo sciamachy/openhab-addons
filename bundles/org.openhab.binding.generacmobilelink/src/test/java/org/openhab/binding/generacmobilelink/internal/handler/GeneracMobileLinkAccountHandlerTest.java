@@ -259,14 +259,11 @@ public class GeneracMobileLinkAccountHandlerTest {
     }
 
     @Test
-    public void unexpectedExceptionIsCountedAndDoesNotEndTheSchedule() throws Exception {
+    public void unexpectedExceptionDoesNotEndTheSchedule() throws Exception {
         when(auth0.login(any(), any())).thenThrow(new IllegalStateException("bug"));
         start(bridge(""));
 
         // The runnable must not throw, or the executor would never run it again
-        assertDoesNotThrow(this::poll);
-        assertDoesNotThrow(this::poll);
-        assertEquals(0, offlineCount());
         assertDoesNotThrow(this::poll);
         assertStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
                 TEXT + "communication-error.io-exception");
@@ -334,18 +331,33 @@ public class GeneracMobileLinkAccountHandlerTest {
     }
 
     @Test
-    public void reinitializingStartsTheFailureCountAfresh() throws Exception {
+    public void failedPollBeforeTheBridgeIsOnlineGoesOfflineAtOnce() throws Exception {
+        // Tolerating it would leave the bridge UNKNOWN, with nothing logged, for a whole refresh interval
+        when(auth0.login(any(), any())).thenReturn(tokens());
+        apiStatus = 500;
+        start(bridge(""));
+        poll();
+        assertStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
+                TEXT + "communication-error.io-exception");
+
+        apiStatus = 200;
+        poll();
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
+    }
+
+    @Test
+    public void failedPollAfterAReinitializationGoesOfflineAtOnce() throws Exception {
         when(auth0.login(any(), any())).thenReturn(tokens());
         GeneracMobileLinkAccountHandler handler = start(bridge(""));
         poll();
-        apiStatus = 500;
-        poll();
-        poll();
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
 
         handler.thingUpdated(bridge(""));
+        assertStatus(ThingStatus.UNKNOWN, ThingStatusDetail.NONE, null);
+        apiStatus = 500;
         poll();
-
-        assertEquals(0, offlineCount());
+        assertStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
+                TEXT + "communication-error.io-exception");
     }
 
     @Test

@@ -44,7 +44,7 @@ If MobileLink refuses the login, for example because of a wrong password or beca
 Correct the configuration and save it to try again; in the UI, saving without changes also retries.
 If MobileLink asks for a captcha, log in once through the MobileLink app or website first.
 With a `.things` file, change a value (for example clear `mfaCode`) or disable and re-enable the bridge, since an unchanged file is not reloaded.
-Communication errors take the bridge offline after three failed polls in a row; it keeps trying, and logins that fail this way are spaced out from five minutes up to one hour (token refreshes from one minute up to one hour), or longer if MobileLink asks for it.
+Communication errors take an online bridge offline after three failed polls in a row (a bridge that is not online yet, such as right after start-up, goes offline at the first one); it keeps trying, and logins that fail this way are spaced out from five minutes up to one hour (token refreshes from one minute up to one hour), or longer if MobileLink asks for it.
 
 ### Multi-Factor Authentication
 
