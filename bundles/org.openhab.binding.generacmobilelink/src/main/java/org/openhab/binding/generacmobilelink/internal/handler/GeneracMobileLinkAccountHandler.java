@@ -370,11 +370,13 @@ public class GeneracMobileLinkAccountHandler extends BaseBridgeHandler {
     }
 
     /**
-     * Takes the bridge offline only after {@link #MAX_CONSECUTIVE_POLL_FAILURES} polls in a row have failed.
+     * Takes an online bridge offline only after {@link #MAX_CONSECUTIVE_POLL_FAILURES} polls in a row have failed.
+     * A bridge that is not online yet (the first poll after start-up) goes offline at once: tolerating the failure
+     * would leave it UNKNOWN, with nothing logged, until the next poll a whole refresh interval later.
      */
     private void handlePollFailure(IOException e, int generation) {
         int failures = consecutivePollFailures.incrementAndGet();
-        if (failures < MAX_CONSECUTIVE_POLL_FAILURES) {
+        if (failures < MAX_CONSECUTIVE_POLL_FAILURES && getThing().getStatus() == ThingStatus.ONLINE) {
             logger.debug("Poll failed ({} of {} tolerated before going offline): {}", failures,
                     MAX_CONSECUTIVE_POLL_FAILURES, e.getMessage());
             return;
