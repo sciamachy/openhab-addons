@@ -287,6 +287,16 @@ public class GeneracMobileLinkAccountHandler extends BaseBridgeHandler {
             // Unexpected, but it must not end the schedule, which would freeze the bridge in its last status
             logger.warn("Unexpected error while polling MobileLink", e);
             handlePollFailure(new IOException(e), generation);
+        } catch (OutOfMemoryError e) {
+            throw e;
+        } catch (Error e) {
+            // The executor would swallow it and cancel the schedule, freezing the bridge in its last status without
+            // a trace. An Error is not a passing network problem, so go offline at once instead of tolerating it.
+            logger.warn("Unexpected error while polling MobileLink", e);
+            consecutivePollFailures.incrementAndGet();
+            updateOffline(generation, ThingStatusDetail.COMMUNICATION_ERROR,
+                    "@text/thing.generacmobilelink.account.offline.communication-error.unexpected-error [\""
+                            + String.valueOf(e).replace('"', '\'') + "\"]");
         }
     }
 

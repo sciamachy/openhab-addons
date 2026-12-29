@@ -27,6 +27,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -269,6 +271,48 @@ public class GeneracMobileLinkAccountHandlerTest {
         assertStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
                 TEXT + "communication-error.io-exception");
         verify(futures.get(0), never()).cancel(anyBoolean());
+    }
+
+    @Test
+    public void errorGoesOfflineAtOnceAndDoesNotEndTheSchedule() throws Exception {
+        when(auth0.login(any(), any())).thenThrow(new NoClassDefFoundError("org/example/Missing")).thenReturn(tokens());
+        start(bridge(""));
+
+        assertDoesNotThrow(this::poll);
+        assertStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, TEXT
+                + "communication-error.unexpected-error [\"java.lang.NoClassDefFoundError: org/example/Missing\"]");
+        verify(futures.get(0), never()).cancel(anyBoolean());
+
+        poll();
+        assertStatus(ThingStatus.ONLINE, ThingStatusDetail.NONE, null);
+    }
+
+    @Test
+    public void errorDoesNotStopARealSchedule() throws Exception {
+        CountDownLatch attempts = new CountDownLatch(3);
+        when(auth0.login(any(), any())).thenAnswer(invocation -> {
+            attempts.countDown();
+            throw new AssertionError("bug");
+        });
+        start(bridge(""));
+
+        // A ScheduledThreadPoolExecutor, like openHAB's, never runs a task again once it has thrown
+        ScheduledExecutorService real = Executors.newSingleThreadScheduledExecutor();
+        try {
+            real.scheduleWithFixedDelay(polls.get(0), 0, 10, TimeUnit.MILLISECONDS);
+            assertTrue(attempts.await(5, TimeUnit.SECONDS));
+        } finally {
+            real.shutdownNow();
+        }
+        assertEquals(ThingStatusDetail.COMMUNICATION_ERROR, lastStatus().getStatusDetail());
+    }
+
+    @Test
+    public void outOfMemoryIsNotSwallowed() throws Exception {
+        when(auth0.login(any(), any())).thenThrow(new OutOfMemoryError("test"));
+        start(bridge(""));
+
+        assertThrows(OutOfMemoryError.class, this::poll);
     }
 
     @Test
